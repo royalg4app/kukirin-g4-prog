@@ -1,0 +1,807 @@
+name: Build IPA
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p Sources
+          cat > project.yml <<'EOF_PROJECT'
+          name: ScooterG4
+          options:
+            bundleIdPrefix: com.example
+            deploymentTarget:
+              iOS: "16.0"
+          targets:
+            ScooterG4:
+              type: application
+              platform: iOS
+              sources: [Sources]
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: Scooter G4
+                  UILaunchScreen: {}
+                  NSLocationWhenInUseUsageDescription: Потрібно для вимірювання швидкості
+                  NSMotionUsageDescription: Потрібно для вимірювання віллі
+                  NSBluetoothAlwaysUsageDescription: Потрібно для підключення до самокату
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.example.scooterg4
+                  SWIFT_VERSION: "5.0"
+                  CODE_SIGNING_ALLOWED: "NO"
+          EOF_PROJECT
+          cat > Sources/ScooterG4Pro.swift <<'EOF_SWIFT'
+          // ScooterG4Pro.swift  — iOS 16+, SwiftUI + Swift Charts
+          // Замініть цим файлом попередній ScooterG4App.swift.
+          //
+          // Info.plist:
+          //  NSLocationWhenInUseUsageDescription, NSMotionUsageDescription,
+          //  NSBluetoothAlwaysUsageDescription
+
+          import SwiftUI
+          import Charts
+          import CoreLocation
+          import CoreMotion
+          import CoreBluetooth
+
+          // MARK: - Режими
+
+          enum RideMode: String, CaseIterable, Identifiable {
+              case eco = "ECO", drive = "DRIVE", sport = "SPORT"
+              var id: String { rawValue }
+              var byteValue: UInt8 { self == .eco ? 0 : (self == .drive ? 1 : 2) }
+          }
+
+          // MARK: - Статистика (зберігається на пристрої)
+
+          struct Stats: Codable {
+              var maxSpeed = 0.0
+              var totalKm = 0.0
+              var bestWheelie = 0.0
+              var bestWheelieDistance = 0.0
+              var bestDrag: [String: Double] = [:]   // "25" -> секунди
+              var rides = 0
+              var ridesByHour = [Int](repeating: 0, count: 24) // коли ви їздите
+          }
+
+          final class StatsStore: ObservableObject {
+              @Published var stats: Stats
+              private let key = "stats.v1"
+
+              init() {
+                  if let d = UserDefaults.standard.data(forKey: key),
+                     let s = try? JSONDecoder().decode(Stats.self, from: d) { stats = s } else { stats = Stats() }
+              }
+              func save() {
+                  if let d = try? JSONEncoder().encode(stats) { UserDefaults.standard.set(d, forKey: key) }
+              }
+              func addDistance(_ km: Double) {
+                  stats.totalKm += km
+                  stats.ridesByHour[Calendar.current.component(.hour, from: Date())] += km > 0 ? 0 : 0
+              }
+              func noteRideStart() {
+                  stats.rides += 1
+                  stats.ridesByHour[Calendar.current.component(.hour, from: Date())] += 1
+                  save()
+              }
+              func recordSpeed(_ v: Double) { if v > stats.maxSpeed { stats.maxSpeed = v; save() } }
+              func recordWheelie(_ r: WheelieRecord) {
+                  stats.bestWheelie = max(stats.bestWheelie, r.duration)
+                  stats.bestWheelieDistance = max(stats.bestWheelieDistance, r.distance)
+                  save()
+              }
+              func recordDrag(_ run: DragRun) {
+                  for (t, s) in run.splits {
+                      let k = String(t)
+                      if s < (stats.bestDrag[k] ?? .infinity) { stats.bestDrag[k] = s }
+                  }
+                  save()
+              }
+              func reset() { stats = Stats(); save() }
+          }
+
+          // MARK: - Швидкість (GPS)
+
+          final class SpeedService: NSObject, ObservableObject, CLLocationManagerDelegate {
+              private let manager = CLLocationManager()
+              @Published var speedKmh = 0.0
+              @Published var maxSpeedKmh = 0.0
+              @Published var distanceKm = 0.0
+              var onSample: ((Double, Date) -> Void)?
+              var onDistance: ((Double) -> Void)?
+              private var last: CLLocation?
+
+              override init() {
+                  super.init()
+                  manager.delegate = self
+                  manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+                  manager.activityType = .otherNavigation
+              }
+              func start() { manager.requestWhenInUseAuthorization(); manager.startUpdatingLocation() }
+              func resetSession() { maxSpeedKmh = 0; distanceKm = 0; last = nil }
+
+              func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
+                  guard let loc = locs.last, loc.horizontalAccuracy >= 0, loc.horizontalAccuracy < 30 else { return }
+                  let v = max(loc.speed, 0) * 3.6
+                  speedKmh = v
+                  maxSpeedKmh = max(maxSpeedKmh, v)
+                  if let l = last {
+                      let d = loc.distance(from: l) / 1000
+                      distanceKm += d
+                      onDistance?(d)
+                  }
+                  last = loc
+                  onSample?(v, loc.timestamp)
+              }
+          }
+
+          // MARK: - Speed Drag (розгін)
+
+          struct DragRun: Identifiable {
+              let id = UUID()
+              let date = Date()
+              var splits: [Int: Double]
+          }
+
+          final class DragService: ObservableObject {
+              enum State { case idle, armed, running, done }
+              let targets = [10, 20, 25, 30, 40]
+              @Published var state: State = .idle
+              @Published var elapsed = 0.0
+              @Published var splits: [Int: Double] = [:]
+              @Published var history: [DragRun] = []
+              var onFinish: ((DragRun) -> Void)?
+              private var startTime: Date?
+
+              func arm() { state = .armed; elapsed = 0; splits = [:] }
+              func cancel() { state = .idle }
+
+              func update(speed: Double, time: Date) {
+                  switch state {
+                  case .armed:
+                      if speed > 1.5 { state = .running; startTime = time }
+                  case .running:
+                      guard let s = startTime else { return }
+                      elapsed = time.timeIntervalSince(s)
+                      for t in targets where splits[t] == nil && speed >= Double(t) { splits[t] = elapsed }
+                      let finishedAll = splits[targets.last!] != nil
+                      let stopped = speed < 1.0 && elapsed > 3
+                      if finishedAll || stopped || elapsed > 60 { finish() }
+                  default: break
+                  }
+              }
+              private func finish() {
+                  state = .done
+                  guard !splits.isEmpty else { return }
+                  let run = DragRun(splits: splits)
+                  history.insert(run, at: 0)
+                  onFinish?(run)
+              }
+          }
+
+          // MARK: - Віллі
+
+          struct WheelieRecord: Identifiable {
+              let id = UUID()
+              let duration: Double, maxAngle: Double, distance: Double
+          }
+
+          final class WheelieService: ObservableObject {
+              private let motion = CMMotionManager()
+              @Published var currentAngle = 0.0
+              @Published var isWheelie = false
+              @Published var currentDuration = 0.0
+              @Published var records: [WheelieRecord] = []
+              var speedProvider: () -> Double = { 0 }
+              var onFinish: ((WheelieRecord) -> Void)?
+
+              private var baseline = 0.0, latest = 0.0, maxAngle = 0.0, distance = 0.0
+              private var startTime: Date?, lastTick: Date?
+              var best: Double { records.map(\.duration).max() ?? 0 }
+
+              func start() {
+                  guard motion.isDeviceMotionAvailable else { return }
+                  motion.deviceMotionUpdateInterval = 1.0 / 50.0
+                  motion.startDeviceMotionUpdates(to: .main) { [weak self] d, _ in
+                      guard let self, let d else { return }
+                      self.latest = d.attitude.pitch * 180 / .pi
+                      self.process(abs(self.latest - self.baseline))
+                  }
+              }
+              func calibrate() { baseline = latest }
+              func clear() { records.removeAll() }
+
+              private func process(_ angle: Double) {
+                  currentAngle = angle
+                  let now = Date()
+                  if !isWheelie {
+                      if angle > 15 { isWheelie = true; startTime = now; lastTick = now; maxAngle = angle; distance = 0 }
+                  } else {
+                      maxAngle = max(maxAngle, angle)
+                      if let l = lastTick { distance += speedProvider() / 3.6 * now.timeIntervalSince(l) }
+                      lastTick = now
+                      currentDuration = now.timeIntervalSince(startTime ?? now)
+                      if angle < 8 {
+                          isWheelie = false
+                          if currentDuration >= 0.3 {
+                              let r = WheelieRecord(duration: currentDuration, maxAngle: maxAngle, distance: distance)
+                              records.insert(r, at: 0)
+                              onFinish?(r)
+                          }
+                          currentDuration = 0
+                      }
+                  }
+              }
+          }
+
+          // MARK: - Телеметрія для графіків
+
+          struct Sample: Identifiable { let id = UUID(); let t: Double; let v: Double }
+
+          final class Telemetry: ObservableObject {
+              @Published var speed: [Sample] = []
+              @Published var voltage: [Sample] = []
+              @Published var current: [Sample] = []
+              private let t0 = Date().timeIntervalSince1970
+              private let cap = 120
+              private var now: Double { Date().timeIntervalSince1970 - t0 }
+
+              func addSpeed(_ v: Double) { speed.append(Sample(t: now, v: v)); trim(&speed) }
+              func addElectric(volt: Double, amp: Double) {
+                  voltage.append(Sample(t: now, v: volt)); trim(&voltage)
+                  current.append(Sample(t: now, v: amp)); trim(&current)
+              }
+              private func trim(_ a: inout [Sample]) { if a.count > cap { a.removeFirst(a.count - cap) } }
+          }
+
+          // MARK: - Аналіз витрат батареї (BETA)
+
+          final class BatteryService: ObservableObject {
+              @Published var energyWh = 0.0
+              @Published var whPerKm = 0.0
+              @Published var rangeKm = 0.0
+              var capacityWh = 551.0 // TODO: перевірте ємність вашої моделі
+              private var last: Date?
+              private var startDistance: Double?
+
+              func update(volt: Double, amp: Double, percent: Double, distanceKm: Double) {
+                  let now = Date()
+                  if let l = last { energyWh += max(volt * amp, 0) * now.timeIntervalSince(l) / 3600 }
+                  last = now
+                  if startDistance == nil { startDistance = distanceKm }
+                  let km = distanceKm - (startDistance ?? 0)
+                  if km > 0.1 { whPerKm = energyWh / km }
+                  if whPerKm > 0 { rangeKm = capacityWh * percent / 100 / whPerKm }
+              }
+              func reset() { energyWh = 0; whPerKm = 0; rangeKm = 0; last = nil; startDistance = nil }
+          }
+
+          // MARK: - Bluetooth: керування самокатом
+          // Kukirin G4: протокол невідомий. Спочатку вкладка "BLE" працює лише на читання
+          // (підписка на notify, журнал пакетів). Запис вимкнено, доки ви явно не дозволите.
+
+          struct FoundDevice: Identifiable {
+              let id: UUID
+              let name: String
+              var rssi: Int
+              let peripheral: CBPeripheral
+          }
+
+          final class ScooterBLE: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+              private var central: CBCentralManager!
+              private var peripheral: CBPeripheral?
+              private var chars: [String: CBCharacteristic] = [:]
+              private var pinTimer: Timer?
+              private var demoTimer: Timer?
+
+              @Published var status = "Не підключено"
+              @Published var isConnected = false
+              @Published var isScanning = false
+              @Published var pinnedMode: RideMode?
+              @Published var isLocked = false
+              @Published var battery = 100.0
+              @Published var devices: [FoundDevice] = []
+              @Published var characteristics: [String] = []
+              @Published var log: [String] = []
+              @Published var allowWrites = false
+              @Published var writeTarget = ""
+              var onTelemetry: ((Double, Double, Double) -> Void)? // вольти, ампери, %
+
+              var writableKeys: [String] {
+                  chars.filter { $0.value.properties.contains(.write) || $0.value.properties.contains(.writeWithoutResponse) }
+                      .keys.sorted()
+              }
+
+              override init() { super.init(); central = CBCentralManager(delegate: self, queue: nil) }
+
+              // Пошук і підключення
+              func connect() { scan() }
+              func scan() {
+                  guard central.state == .poweredOn else { status = "Bluetooth вимкнено"; return }
+                  devices = []
+                  isScanning = true
+                  status = "Пошук…"
+                  central.scanForPeripherals(withServices: nil)
+              }
+              func stopScan() { central.stopScan(); isScanning = false }
+              func connect(_ d: FoundDevice) {
+                  stopScan()
+                  peripheral = d.peripheral
+                  d.peripheral.delegate = self
+                  status = "Підключення до \(d.name)…"
+                  central.connect(d.peripheral)
+              }
+              func disconnect() { if let p = peripheral { central.cancelPeripheralConnection(p) } }
+
+              // Журнал
+              private func hex(_ d: Data) -> String { d.map { String(format: "%02X", $0) }.joined(separator: " ") }
+              func addLog(_ s: String) {
+                  let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
+                  log.append("\(f.string(from: Date())) \(s)")
+                  if log.count > 500 { log.removeFirst(log.count - 500) }
+              }
+
+              // Запис (тільки якщо дозволено вручну)
+              func writeRaw(_ data: Data) {
+                  guard allowWrites, let c = chars[writeTarget], let p = peripheral else {
+                      addLog("Запис заблоковано"); return
+                  }
+                  let type: CBCharacteristicWriteType = c.properties.contains(.write) ? .withResponse : .withoutResponse
+                  p.writeValue(data, for: c, type: type)
+                  addLog("TX \(c.uuid.uuidString): \(hex(data))")
+              }
+              private func send(_ bytes: [UInt8]) { writeRaw(Data(bytes)) }
+
+              // Команди (TODO: реальні пакети Kukirin G4)
+              func setMode(_ m: RideMode) { send([0x5A, 0xA5, 0x01, m.byteValue]) }
+              func resetODO() { send([0x5A, 0xA5, 0x10, 0x00]) }
+              func setLock(_ on: Bool) { isLocked = on; send([0x5A, 0xA5, 0x20, on ? 1 : 0]) }
+
+              func pin(_ mode: RideMode?) {
+                  pinnedMode = mode
+                  pinTimer?.invalidate()
+                  guard let mode else { return }
+                  setMode(mode)
+                  pinTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                      self?.setMode(mode)
+                  }
+              }
+
+              func toggleDemo(speed: @escaping () -> Double) {
+                  if demoTimer != nil { demoTimer?.invalidate(); demoTimer = nil; status = "Демо вимкнено"; return }
+                  status = "Демо-режим"
+                  demoTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                      guard let self else { return }
+                      let s = speed()
+                      self.battery = max(self.battery - 0.01, 0)
+                      let amp = s * 0.45 + Double.random(in: 0...1.5)
+                      let volt = 42 + self.battery * 0.12 - amp * 0.05
+                      self.onTelemetry?(volt, amp, self.battery)
+                  }
+              }
+
+              private func parse(_ data: Data) {
+                  // TODO: після вивчення журналу — onTelemetry?(volt, amp, percent)
+              }
+
+              // CBCentralManagerDelegate
+              func centralManagerDidUpdateState(_ c: CBCentralManager) {}
+              func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral,
+                                  advertisementData: [String: Any], rssi: NSNumber) {
+                  let name = p.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "Без назви"
+                  if let i = devices.firstIndex(where: { $0.id == p.identifier }) {
+                      devices[i].rssi = rssi.intValue
+                  } else {
+                      devices.append(FoundDevice(id: p.identifier, name: name, rssi: rssi.intValue, peripheral: p))
+                      devices.sort { $0.rssi > $1.rssi }
+                  }
+              }
+              func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+                  isConnected = true; status = "Підключено"
+                  chars = [:]; characteristics = []
+                  addLog("Підключено до \(p.name ?? p.identifier.uuidString)")
+                  p.discoverServices(nil)
+              }
+              func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+                  isConnected = false; status = "Відключено"; chars = [:]
+                  addLog("Відключено")
+              }
+
+              // CBPeripheralDelegate
+              func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+                  p.services?.forEach { p.discoverCharacteristics(nil, for: $0) }
+              }
+              private func props(_ p: CBCharacteristicProperties) -> String {
+                  var a: [String] = []
+                  if p.contains(.read) { a.append("read") }
+                  if p.contains(.write) { a.append("write") }
+                  if p.contains(.writeWithoutResponse) { a.append("writeNoResp") }
+                  if p.contains(.notify) { a.append("notify") }
+                  if p.contains(.indicate) { a.append("indicate") }
+                  return a.joined(separator: ",")
+              }
+              func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+                  for c in s.characteristics ?? [] {
+                      chars[c.uuid.uuidString] = c
+                      characteristics.append("\(s.uuid.uuidString) / \(c.uuid.uuidString) [\(props(c.properties))]")
+                      if c.properties.contains(.notify) || c.properties.contains(.indicate) { p.setNotifyValue(true, for: c) }
+                      if c.properties.contains(.read) { p.readValue(for: c) }
+                  }
+                  if writeTarget.isEmpty, let first = writableKeys.first { writeTarget = first }
+              }
+              func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+                  guard let d = c.value else { return }
+                  addLog("RX \(c.uuid.uuidString): \(hex(d))")
+                  parse(d)
+              }
+          }
+
+          // MARK: - Збірка всього разом
+
+          final class AppModel: ObservableObject {
+              let speed = SpeedService(), wheelie = WheelieService(), drag = DragService()
+              let ble = ScooterBLE(), battery = BatteryService(), stats = StatsStore(), telemetry = Telemetry()
+
+              init() {
+                  wheelie.speedProvider = { [speed] in speed.speedKmh }
+                  speed.onSample = { [weak self] v, t in
+                      guard let self else { return }
+                      self.drag.update(speed: v, time: t)
+                      self.telemetry.addSpeed(v)
+                      self.stats.recordSpeed(v)
+                  }
+                  speed.onDistance = { [weak self] km in self?.stats.stats.totalKm += km }
+                  wheelie.onFinish = { [weak self] r in self?.stats.recordWheelie(r) }
+                  drag.onFinish = { [weak self] run in self?.stats.recordDrag(run) }
+                  ble.onTelemetry = { [weak self] v, a, p in
+                      guard let self else { return }
+                      self.telemetry.addElectric(volt: v, amp: a)
+                      self.battery.update(volt: v, amp: a, percent: p, distanceKm: self.speed.distanceKm)
+                  }
+              }
+              func start() {
+                  UIApplication.shared.isIdleTimerDisabled = true
+                  speed.start(); wheelie.start(); stats.noteRideStart()
+              }
+          }
+
+          // MARK: - UI
+
+          @main
+          struct ScooterG4ProApp: App {
+              @StateObject private var model = AppModel()
+              var body: some Scene {
+                  WindowGroup {
+                      TabView {
+                          RideView().tabItem { Label("Їзда", systemImage: "speedometer") }
+                          DragView().tabItem { Label("Drag", systemImage: "flag.checkered") }
+                          GraphsView().tabItem { Label("Графіки", systemImage: "chart.xyaxis.line") }
+                          StatsView().tabItem { Label("Статистика", systemImage: "trophy") }
+                          DebugView().tabItem { Label("BLE", systemImage: "antenna.radiowaves.left.and.right") }
+                      }
+                      .environmentObject(model)
+                      .environmentObject(model.speed).environmentObject(model.wheelie)
+                      .environmentObject(model.drag).environmentObject(model.ble)
+                      .environmentObject(model.battery).environmentObject(model.stats)
+                      .environmentObject(model.telemetry)
+                      .preferredColorScheme(.dark)
+                      .onAppear { model.start() }
+                  }
+              }
+          }
+
+          func statView(_ title: String, _ value: String) -> some View {
+              VStack(spacing: 2) {
+                  Text(value).font(.title3.bold()).monospacedDigit()
+                  Text(title).font(.caption2).foregroundColor(.gray)
+              }
+          }
+
+          // --- Їзда
+
+          struct RideView: View {
+              @EnvironmentObject var model: AppModel
+              @EnvironmentObject var speed: SpeedService
+              @EnvironmentObject var wheelie: WheelieService
+              @EnvironmentObject var ble: ScooterBLE
+              @State private var mode: RideMode = .drive
+              @State private var confirmODO = false
+
+              var body: some View {
+                  ScrollView {
+                      VStack(spacing: 20) {
+                          Text(String(format: "%.0f", speed.speedKmh))
+                              .font(.system(size: 110, weight: .bold, design: .rounded)).monospacedDigit()
+                          Text("км/год").foregroundColor(.gray)
+                          HStack(spacing: 24) {
+                              statView("МАКС", String(format: "%.1f", speed.maxSpeedKmh))
+                              statView("ДИСТАНЦІЯ", String(format: "%.2f км", speed.distanceKm))
+                          }
+
+                          Picker("Режим", selection: $mode) {
+                              ForEach(RideMode.allCases) { Text($0.rawValue).tag($0) }
+                          }
+                          .pickerStyle(.segmented)
+                          .onChange(of: mode) { m in
+                              ble.setMode(m)
+                              if ble.pinnedMode != nil { ble.pin(m) }
+                          }
+
+                          controls
+                          wheelieCard
+
+                          HStack {
+                              Circle().fill(ble.isConnected ? .green : .red).frame(width: 10, height: 10)
+                              Text(ble.status).font(.footnote).foregroundColor(.gray)
+                              Spacer()
+                              Button("Демо") { ble.toggleDemo { speed.speedKmh } }.font(.footnote)
+                          }
+                      }
+                      .padding()
+                  }
+                  .alert("Скинути ODO?", isPresented: $confirmODO) {
+                      Button("Скинути", role: .destructive) { ble.resetODO() }
+                      Button("Скасувати", role: .cancel) {}
+                  }
+              }
+
+              private var controls: some View {
+                  VStack(spacing: 10) {
+                      Toggle("Фіксація режиму (Pin Mode)", isOn: Binding(
+                          get: { ble.pinnedMode != nil },
+                          set: { ble.pin($0 ? mode : nil) }))
+                      Toggle("Блокування самокату", isOn: Binding(
+                          get: { ble.isLocked }, set: { ble.setLock($0) }))
+                      Button("Скинути ODO", role: .destructive) { confirmODO = true }
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                  }
+                  .padding().background(Color.white.opacity(0.08))
+                  .clipShape(RoundedRectangle(cornerRadius: 16))
+              }
+
+              private var wheelieCard: some View {
+                  VStack(alignment: .leading, spacing: 10) {
+                      HStack {
+                          Text("Віллі").font(.headline)
+                          Spacer()
+                          if wheelie.isWheelie { Text("🔥 ВІЛЛІ!").bold().foregroundColor(.orange) }
+                      }
+                      HStack(spacing: 20) {
+                          statView("КУТ", String(format: "%.0f°", wheelie.currentAngle))
+                          statView("ЧАС", String(format: "%.1f с", wheelie.currentDuration))
+                          statView("РЕКОРД", String(format: "%.1f с", wheelie.best))
+                      }
+                      HStack {
+                          Button("Калібрувати (самокат рівно)") { wheelie.calibrate() }.buttonStyle(.borderedProminent)
+                          Button("Очистити") { wheelie.clear() }.buttonStyle(.bordered)
+                      }.font(.footnote)
+                      ForEach(wheelie.records.prefix(5)) { r in
+                          HStack {
+                              Text(String(format: "%.1f с", r.duration)); Spacer()
+                              Text(String(format: "%.0f° · %.0f м", r.maxAngle, r.distance)).foregroundColor(.gray)
+                          }.font(.subheadline)
+                      }
+                  }
+                  .padding().background(Color.white.opacity(0.08))
+                  .clipShape(RoundedRectangle(cornerRadius: 16))
+              }
+          }
+
+          // --- Speed Drag
+
+          struct DragView: View {
+              @EnvironmentObject var drag: DragService
+              @EnvironmentObject var speed: SpeedService
+
+              var body: some View {
+                  ScrollView {
+                      VStack(spacing: 20) {
+                          Text(String(format: "%.0f км/год", speed.speedKmh)).font(.title2).foregroundColor(.gray)
+                          Text(String(format: "%.2f с", drag.elapsed))
+                              .font(.system(size: 72, weight: .bold, design: .rounded)).monospacedDigit()
+                          Text(label).foregroundColor(.gray)
+
+                          ForEach(drag.targets, id: \.self) { t in
+                              HStack {
+                                  Text("0–\(t) км/год"); Spacer()
+                                  Text(drag.splits[t].map { String(format: "%.2f с", $0) } ?? "—")
+                                      .monospacedDigit().foregroundColor(drag.splits[t] == nil ? .gray : .green)
+                              }
+                              .padding().background(Color.white.opacity(0.08))
+                              .clipShape(RoundedRectangle(cornerRadius: 12))
+                          }
+
+                          Button(drag.state == .armed || drag.state == .running ? "Скасувати" : "Готовий до старту") {
+                              drag.state == .armed || drag.state == .running ? drag.cancel() : drag.arm()
+                          }
+                          .buttonStyle(.borderedProminent).controlSize(.large)
+
+                          Text("Точність обмежена частотою GPS (~1 Гц): похибка до ±0,5 с.")
+                              .font(.caption).foregroundColor(.gray).multilineTextAlignment(.center)
+                      }
+                      .padding()
+                  }
+              }
+              private var label: String {
+                  switch drag.state {
+                  case .idle: return "Натисніть «Готовий до старту»"
+                  case .armed: return "Стійте на місці й стартуйте"
+                  case .running: return "Розгін…"
+                  case .done: return "Готово"
+                  }
+              }
+          }
+
+          // --- Графіки + аналіз батареї
+
+          struct GraphsView: View {
+              @EnvironmentObject var telemetry: Telemetry
+              @EnvironmentObject var battery: BatteryService
+
+              var body: some View {
+                  ScrollView {
+                      VStack(spacing: 16) {
+                          card("Швидкість, км/год", telemetry.speed, .blue)
+                          card("Напруга, В", telemetry.voltage, .green)
+                          card("Струм, А", telemetry.current, .orange)
+
+                          VStack(alignment: .leading, spacing: 8) {
+                              Text("Аналіз витрат батареї (БЕТА)").font(.headline)
+                              HStack(spacing: 20) {
+                                  statView("ВИКОРИСТАНО", String(format: "%.1f Вт·г", battery.energyWh))
+                                  statView("ВИТРАТА", String(format: "%.1f Вт·г/км", battery.whPerKm))
+                                  statView("ЗАПАС ХОДУ", String(format: "%.0f км", battery.rangeKm))
+                              }
+                              Button("Скинути") { battery.reset() }.font(.footnote)
+                          }
+                          .padding().frame(maxWidth: .infinity, alignment: .leading)
+                          .background(Color.white.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 16))
+                      }
+                      .padding()
+                  }
+              }
+
+              private func card(_ title: String, _ data: [Sample], _ color: Color) -> some View {
+                  VStack(alignment: .leading) {
+                      Text(title).font(.headline)
+                      Chart(data) { LineMark(x: .value("t", $0.t), y: .value("v", $0.v)).foregroundStyle(color) }
+                          .frame(height: 140)
+                  }
+                  .padding().background(Color.white.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 16))
+              }
+          }
+
+          // --- Статистика
+
+          struct StatsView: View {
+              @EnvironmentObject var store: StatsStore
+
+              var body: some View {
+                  let s = store.stats
+                  ScrollView {
+                      VStack(spacing: 16) {
+                          HStack(spacing: 20) {
+                              statView("МАКС. ШВИДКІСТЬ", String(format: "%.1f", s.maxSpeed))
+                              statView("ВСЬОГО КМ", String(format: "%.1f", s.totalKm))
+                              statView("ЗАПУСКІВ", "\(s.rides)")
+                          }
+                          section("Рекорди розгону") {
+                              if s.bestDrag.isEmpty { Text("Ще немає заїздів").foregroundColor(.gray) }
+                              ForEach(s.bestDrag.keys.sorted { Int($0)! < Int($1)! }, id: \.self) { k in
+                                  HStack { Text("0–\(k) км/год"); Spacer()
+                                      Text(String(format: "%.2f с", s.bestDrag[k]!)).monospacedDigit() }
+                              }
+                          }
+                          section("Віллі") {
+                              HStack { Text("Найдовше"); Spacer(); Text(String(format: "%.1f с", s.bestWheelie)) }
+                              HStack { Text("Найдалі"); Spacer(); Text(String(format: "%.0f м", s.bestWheelieDistance)) }
+                          }
+                          section("Коли ви їздите (за годинами)") {
+                              Chart(0..<24, id: \.self) { h in
+                                  BarMark(x: .value("Година", h), y: .value("Запуски", s.ridesByHour[h]))
+                              }.frame(height: 120)
+                          }
+                          Button("Скинути статистику", role: .destructive) { store.reset() }.font(.footnote)
+                      }
+                      .padding()
+                  }
+              }
+
+              private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+                  VStack(alignment: .leading, spacing: 8) {
+                      Text(title).font(.headline)
+                      content()
+                  }
+                  .padding().frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color.white.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 16))
+              }
+          }
+
+          // --- BLE: пошук, характеристики, журнал
+
+          struct DebugView: View {
+              @EnvironmentObject var ble: ScooterBLE
+
+              var body: some View {
+                  ScrollView {
+                      VStack(alignment: .leading, spacing: 14) {
+                          HStack {
+                              Button(ble.isScanning ? "Зупинити пошук" : "Шукати пристрої") {
+                                  ble.isScanning ? ble.stopScan() : ble.scan()
+                              }.buttonStyle(.borderedProminent)
+                              if ble.isConnected {
+                                  Button("Відключити") { ble.disconnect() }.buttonStyle(.bordered)
+                              }
+                          }
+                          Text(ble.status).font(.footnote).foregroundColor(.gray)
+
+                          if !ble.isConnected {
+                              box("Знайдені пристрої") {
+                                  if ble.devices.isEmpty { Text("Нічого немає. Увімкніть самокат і закрийте офіційний додаток.").foregroundColor(.gray) }
+                                  ForEach(ble.devices) { d in
+                                      Button { ble.connect(d) } label: {
+                                          HStack { Text(d.name); Spacer(); Text("\(d.rssi) dBm").foregroundColor(.gray) }
+                                      }
+                                  }
+                              }
+                          } else {
+                              box("Характеристики") {
+                                  ForEach(ble.characteristics, id: \.self) {
+                                      Text($0).font(.system(.caption2, design: .monospaced))
+                                  }
+                              }
+                              box("Запис (обережно)") {
+                                  Toggle("Дозволити запис у самокат", isOn: $ble.allowWrites)
+                                  Picker("Характеристика", selection: $ble.writeTarget) {
+                                      ForEach(ble.writableKeys, id: \.self) { Text($0).tag($0) }
+                                  }
+                                  Text("Невідомі команди можуть змінити налаштування самокату. Тримайте вимкненим, доки не знаєте протокол.")
+                                      .font(.caption).foregroundColor(.gray)
+                              }
+                          }
+
+                          box("Журнал пакетів") {
+                              Text(ble.log.suffix(80).joined(separator: "\n"))
+                                  .font(.system(.caption2, design: .monospaced))
+                                  .textSelection(.enabled)
+                              HStack {
+                                  Button("Копіювати все") { UIPasteboard.general.string = ble.log.joined(separator: "\n") }
+                                  Button("Очистити") { ble.log.removeAll() }
+                              }.font(.footnote)
+                          }
+                      }
+                      .padding()
+                  }
+              }
+
+              private func box<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+                  VStack(alignment: .leading, spacing: 8) {
+                      Text(title).font(.headline)
+                      content()
+                  }
+                  .padding().frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color.white.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 16))
+              }
+          }
+          EOF_SWIFT
+      - name: Generate Xcode project
+        run: brew install xcodegen && xcodegen generate
+      - name: Build
+        run: |
+          xcodebuild -project ScooterG4.xcodeproj -scheme ScooterG4 \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/ScooterG4.app Payload/
+          zip -r ScooterG4.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScooterG4-ipa
+          path: ScooterG4.ipa
